@@ -246,8 +246,7 @@ fn gate_proj_kernel(
     }
 }
 
-/// This kernel needs to compute dot product with every dim
-/// Will launch vocab_size * 32 units
+
 #[cube(launch)]
 fn q8_lm_head_kernel(
     hidden_states: &Tensor<f32>, // [dim]
@@ -256,8 +255,9 @@ fn q8_lm_head_kernel(
     output: &mut Tensor<f32>,    // [vocab_size]
     #[comptime] dim: usize,
 ) {
-    let row = ABSOLUTE_POS / 32; // 32 lanes operate on same row, a plane
-    let lane = ABSOLUTE_POS % 32;
+    let plane_dim = usize::cast_from(PLANE_DIM);
+    let lane = usize::cast_from(UNIT_POS_PLANE);
+    let row = ABSOLUTE_POS / plane_dim;
     if row >= output.len() {
         terminate!()
     }
@@ -265,15 +265,8 @@ fn q8_lm_head_kernel(
     let scales_per_row = dim / 64;
 
     let mut acc = 0.0f32;
-    // col of embedding matrix
-    // each lane will handle 64 values
-    for k in 0..(dim / 32) {
-        // lane 0 will fetch first row's first address, lane 1 will fetch first row's second address, and so on.
-        // essentially all lanes in the plane will fetch 32 values simultaneously
-        // Then at second iteration of this loop,
-        // lane 0 will fetch first row's 33rd address, lane 1 will fetch first row's 34th address, and so on.
-        // By the end, full row will be complete
-        let col = k * 32 + lane;
+    for k in 0..(dim / plane_dim) {
+        let col = k * plane_dim + lane;
         let word_idx = words_per_row * row + col / 4;
         let shift = (u32::cast_from(col) % 4) * 8u32;
         let word = embeddings[word_idx];
@@ -289,6 +282,7 @@ fn q8_lm_head_kernel(
         output[row] = total;
     }
 }
+
 
 // Will launch vocab_size / num_scans units
 // e.g. vocab_size = 248320
@@ -583,7 +577,9 @@ impl CustomKernels for CubeBackend {
         let [vocab_size, dim] = embeddings.shape().dims::<2>();
         let output = Self::float_empty(Shape::from([vocab_size]), &device, FloatDType::F32);
 
-        let num_units = vocab_size * 32;
+        //let num_units = vocab_size * 64;
+        let plane_size = (client.properties().hardware.plane_size_max as usize).max(1);
+        let num_units = vocab_size * plane_size;
         let cube_dim = CubeDim::new_3d(256, 1, 1);
         let cube_count = CubeCount::Static((num_units as u32).div_ceil(cube_dim.x), 1, 1);
 
